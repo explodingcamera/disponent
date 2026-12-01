@@ -1,30 +1,33 @@
-use proc_macro2::TokenStream;
-use quote::quote;
+use proc_macro2::{Span, TokenStream};
+use quote::{format_ident, quote, quote_spanned};
 use syn::{Result, spanned::Spanned};
 
-use crate::InherentConfig;
+use crate::{
+    InherentConfig, Variant, cfg_attr, cfg_condition,
+    conditional::{Bound, with_cfg_bounds},
+};
 
 struct ForwardCtx<'a> {
     inherent_vis: Option<&'a syn::Visibility>,
     inline: bool,
-    enum_ident: &'a syn::Ident,
     trait_path: &'a syn::Path,
     trait_ty_generics: &'a syn::TypeGenerics<'a>,
-    variants: &'a [(&'a syn::Ident, &'a syn::Type, &'a Vec<syn::Attribute>)],
-    fallback_variant: Option<(&'a syn::Ident, &'a syn::Type)>,
-    trait_generics: Option<(
-        &'a syn::Generics,
-        Option<&'a syn::WhereClause>,
-        &'a Vec<TokenStream>,
-    )>,
+    variants: &'a [Variant<'a>],
+    inherent_trait_generics: Option<&'a syn::Generics>,
+    variant_bounds: &'a TokenStream,
 }
 
-pub fn forward_to_variant(
+const MISSING_FALLBACK: &str =
+    "Mark one enabled enum variant with `#[fallback]` to forward this method without a receiver";
+
+/// Generate the dispatch implementation for the enum.
+pub(super) fn forward_to_variant(
     inherent: Option<&InherentConfig>,
     inline: bool,
     enum_def: &syn::ItemEnum,
     trait_def: &syn::ItemTrait,
     remote_path: Option<&syn::Path>,
+    variants: &[Variant<'_>],
 ) -> Result<TokenStream> {
     if !enum_def.generics.params.is_empty() && !trait_def.generics.params.is_empty() {
         return Err(syn::Error::new(
@@ -43,37 +46,13 @@ pub fn forward_to_variant(
         }
     }
 
-    let variants: Vec<(&syn::Ident, &syn::Type, &Vec<syn::Attribute>)> = enum_def
-        .variants
-        .iter()
-        .filter_map(|v| match &v.fields {
-            syn::Fields::Unnamed(f) if f.unnamed.len() == 1 => {
-                Some((&v.ident, &f.unnamed.first()?.ty, &v.attrs))
-            }
-            _ => None,
-        })
-        .collect();
-
-    let fallback_variants: Vec<_> = variants
-        .iter()
-        .filter(|(_, _, attrs)| attrs.iter().any(is_fallback_attr))
-        .collect();
-    if fallback_variants.len() > 1 {
-        return Err(syn::Error::new(
-            enum_def.ident.span(),
-            "Only one enum variant can be marked with #[fallback]",
-        ));
-    }
-    let fallback_variant = fallback_variants
-        .first()
-        .map(|(ident, ty, _)| (*ident, *ty));
-
-    if variants.len() != enum_def.variants.len() {
-        return Err(syn::Error::new(
-            enum_def.span(),
-            "All variants must be newtype with one field",
-        ));
-    }
+    let fallbacks: Vec<_> = variants.iter().filter(|variant| variant.fallback).collect();
+    let missing_condition = (!fallbacks.is_empty()
+        && fallbacks.iter().all(|variant| variant.cfg.is_some()))
+    .then(|| {
+        let conditions = fallbacks.iter().filter_map(|variant| variant.cfg.as_ref());
+        quote!(not(any(#(#conditions),*)))
+    });
 
     let (enum_impl_generics, enum_ty_generics, enum_where_clause) =
         enum_def.generics.split_for_impl();
@@ -83,72 +62,103 @@ pub fn forward_to_variant(
     let local_trait_path: syn::Path = trait_def.ident.clone().into();
     let trait_path = remote_path.unwrap_or(&local_trait_path);
 
-    let variant_bounds: Vec<_> = if !trait_def.generics.params.is_empty() {
+    let generic_trait = !trait_def.generics.params.is_empty();
+    let bounds: Vec<_> = if generic_trait {
         variants
             .iter()
-            .map(|(_, ty, _)| quote! { #ty: #trait_path #trait_ty_generics })
+            .map(|variant| {
+                let ty = variant.ty;
+                Bound {
+                    predicate: quote!(#ty: #trait_path #trait_ty_generics),
+                    cfg: variant.cfg.clone(),
+                }
+            })
             .collect()
     } else {
         Default::default()
     };
-
-    let trait_generics = (inherent.is_some() && !trait_def.generics.params.is_empty()).then_some((
-        &trait_def.generics,
-        trait_where_clause,
-        &variant_bounds,
-    ));
 
     let inherent_vis = inherent.map(|i| match i {
         InherentConfig::Inherit => &enum_def.vis,
         InherentConfig::Explicit(vis) => vis,
     });
 
-    let ctx = ForwardCtx {
-        inherent_vis,
-        inline,
-        enum_ident,
-        trait_path,
-        trait_ty_generics: &trait_ty_generics,
-        variants: &variants,
-        fallback_variant,
-        trait_generics,
-    };
-
-    let methods: Vec<_> = trait_def
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            syn::TraitItem::Fn(m) => Some(generate_method(m, &ctx)),
-            _ => None,
-        })
-        .collect::<Result<_>>()?;
-
-    Ok(if inherent.is_some() {
-        let where_clause = build_where_clause(enum_where_clause, None, &[]);
-        quote! {
-            #[automatically_derived]
-            impl #enum_impl_generics #enum_ident #enum_ty_generics #where_clause { #(#methods)* }
+    with_cfg_bounds(&bounds, |variant_bounds| {
+        let ctx = ForwardCtx {
+            inherent_vis,
+            inline,
+            trait_path,
+            trait_ty_generics: &trait_ty_generics,
+            variants,
+            inherent_trait_generics: (inherent.is_some() && generic_trait)
+                .then_some(&trait_def.generics),
+            variant_bounds,
+        };
+        let mut methods = TokenStream::new();
+        for item in &trait_def.items {
+            let syn::TraitItem::Fn(method) = item else {
+                continue;
+            };
+            let method_condition = cfg_condition(&method.attrs);
+            let mut emit = |fallback, condition: Option<&TokenStream>| -> Result<()> {
+                let choice_cfg = cfg_attr(condition);
+                let tokens = match generate_method(method, &ctx, fallback) {
+                    Ok(tokens) => tokens,
+                    Err(error) if method_condition.is_some() || condition.is_some() => {
+                        let method_cfg = cfg_attr(method_condition.as_ref());
+                        let error = error.to_compile_error();
+                        quote!(#method_cfg #error)
+                    }
+                    Err(error) => return Err(error),
+                };
+                methods.extend(quote!(#choice_cfg #tokens));
+                Ok(())
+            };
+            if method.sig.receiver().is_some() || fallbacks.is_empty() {
+                emit(None, None)?;
+            } else {
+                // If two fallback variants are enabled, Rust reports duplicate methods.
+                for fallback in &fallbacks {
+                    emit(Some(*fallback), fallback.cfg.as_ref())?;
+                }
+                if let Some(condition) = &missing_condition {
+                    emit(None, Some(condition))?;
+                }
+            }
         }
-    } else {
-        let where_clause =
-            build_where_clause(enum_where_clause, trait_where_clause, &variant_bounds);
-        quote! {
-            #[automatically_derived]
-            impl #enum_impl_generics #trait_impl_generics #trait_path #trait_ty_generics for #enum_ident #enum_ty_generics #where_clause { #(#methods)* }
+
+        if inherent.is_some() {
+            Ok(quote! {
+                impl #enum_impl_generics #enum_ident #enum_ty_generics #enum_where_clause {
+                    #methods
+                }
+            })
+        } else {
+            let where_clause =
+                build_where_clause(enum_where_clause, trait_where_clause, variant_bounds);
+            Ok(quote! {
+                #[automatically_derived]
+                impl #enum_impl_generics #trait_impl_generics #trait_path #trait_ty_generics for #enum_ident #enum_ty_generics #where_clause {
+                    #methods
+                }
+            })
         }
     })
 }
 
-fn generate_method(method: &syn::TraitItemFn, ctx: &ForwardCtx<'_>) -> Result<TokenStream> {
+fn generate_method(
+    method: &syn::TraitItemFn,
+    ctx: &ForwardCtx<'_>,
+    fallback_variant: Option<&Variant<'_>>,
+) -> Result<TokenStream> {
     let ForwardCtx {
         inherent_vis: inherent,
         inline,
-        enum_ident,
         trait_path,
         trait_ty_generics,
         variants,
-        fallback_variant,
-        trait_generics,
+        inherent_trait_generics,
+        variant_bounds,
     } = ctx;
 
     let mut sig = method.sig.clone();
@@ -167,19 +177,18 @@ fn generate_method(method: &syn::TraitItemFn, ctx: &ForwardCtx<'_>) -> Result<To
         ));
     }
 
-    if !has_receiver && fallback_variant.is_none() {
-        return Err(syn::Error::new(
-            sig.ident.span(),
-            "Methods without a receiver require a #[fallback] enum variant",
-        ));
+    let future_output = extract_future_output(&sig.output);
+    if future_output.is_some()
+        && let syn::ReturnType::Type(_, ty) = &mut sig.output
+        && let syn::Type::ImplTrait(ty) = ty.as_mut()
+    {
+        // Use the macro's edition for lifetime capture in older caller editions.
+        ty.impl_token.span = Span::mixed_site();
     }
+    let output = future_output.as_ref().unwrap_or(&sig.output);
+    let returns_self = returns_bare_self(output);
 
-    let (is_impl_future, ret) = extract_future_output(&sig.output);
-    sig.output = ret;
-    let is_async = is_impl_future || sig.asyncness.is_some();
-    sig.asyncness = is_async.then(|| syn::Token![async](proc_macro2::Span::call_site()));
-
-    if let Some((trait_gens, trait_where, variant_bounds)) = *trait_generics {
+    if let Some(trait_gens) = inherent_trait_generics {
         // Check for generic name clashes
         let trait_names: std::collections::HashSet<_> = trait_gens
             .params
@@ -207,34 +216,33 @@ fn generate_method(method: &syn::TraitItemFn, ctx: &ForwardCtx<'_>) -> Result<To
             .cloned()
             .collect();
 
-        sig.generics.where_clause = build_where_clause(
-            sig.generics.where_clause.as_ref(),
-            trait_where,
-            variant_bounds,
-        );
-    }
-
-    if !has_receiver
-        && let Some((_, fallback_ty)) = fallback_variant
-        && let Some(where_clause) = &mut sig.generics.where_clause
-    {
-        for predicate in &mut where_clause.predicates {
-            if let syn::WherePredicate::Type(ty_pred) = predicate {
-                replace_self_with(&mut ty_pred.bounded_ty, fallback_ty);
-                for bound in &mut ty_pred.bounds {
-                    if let syn::TypeParamBound::Trait(trait_bound) = bound {
-                        replace_self_in_path(&mut trait_bound.path, fallback_ty);
-                    }
-                }
-            }
+        if let Some(trait_where) = &trait_gens.where_clause {
+            sig.generics
+                .make_where_clause()
+                .predicates
+                .extend(trait_where.predicates.clone());
         }
     }
 
-    let returns_self = returns_bare_self(&method.sig.output);
+    if !has_receiver
+        && inherent.is_some()
+        && let Some(fallback) = fallback_variant
+        && let Some(where_clause) = &mut sig.generics.where_clause
+    {
+        for predicate in &mut where_clause.predicates {
+            replace_self_in_predicate(predicate, fallback.ty);
+        }
+    }
 
     if has_receiver {
-        let has_self_in_non_receiver_args = typed_inputs(&method.sig, true)
-            .map(|pat| &*pat.ty)
+        let has_self_in_non_receiver_args = method
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|arg| match arg {
+                syn::FnArg::Typed(arg) => Some(arg.ty.as_ref()),
+                _ => None,
+            })
             .any(type_contains_self);
 
         if has_self_in_non_receiver_args {
@@ -244,7 +252,7 @@ fn generate_method(method: &syn::TraitItemFn, ctx: &ForwardCtx<'_>) -> Result<To
             ));
         }
 
-        if return_type_contains_self(&method.sig.output) && !returns_self {
+        if return_type_contains_self(output) && !returns_self {
             return Err(syn::Error::new(
                 method.sig.output.span(),
                 "Methods with a receiver only support bare `-> Self` return types",
@@ -252,22 +260,22 @@ fn generate_method(method: &syn::TraitItemFn, ctx: &ForwardCtx<'_>) -> Result<To
         }
     }
 
-    // Check for reserved parameter names
-    let inner = quote::format_ident!("__disponent_inner");
-    for p in typed_inputs(&sig, has_receiver) {
-        if let syn::Pat::Ident(pat) = &*p.pat
-            && pat.ident == inner
-        {
-            return Err(syn::Error::new(
-                pat.ident.span(),
-                "Parameter name `__disponent_inner` is reserved. Use a different name.",
-            ));
-        }
-    }
-
-    let attrs = method.attrs.iter().filter(|a| is_attr_allowed(a, true));
-    let vis = inherent.map(|v| quote! { #v });
-    let args: Vec<_> = typed_inputs(&sig, has_receiver).map(|p| &p.pat).collect();
+    let inner = format_ident!("__disponent_inner", span = Span::mixed_site());
+    let args: Vec<_> = sig
+        .inputs
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(index, arg)| {
+            let syn::FnArg::Typed(arg) = arg else {
+                return None;
+            };
+            let binding = format_ident!("__disponent_arg_{index}", span = Span::mixed_site());
+            *arg.pat = syn::parse_quote!(#binding);
+            let condition = cfg_condition(&arg.attrs);
+            let cfg = cfg_attr(condition.as_ref());
+            Some(quote!(#cfg #binding,))
+        })
+        .collect();
 
     let method_ident = &sig.ident;
     // Lifetimes may be late-bound, so let Rust infer them at the call site.
@@ -283,43 +291,122 @@ fn generate_method(method: &syn::TraitItemFn, ctx: &ForwardCtx<'_>) -> Result<To
         .collect();
     let turbofish = (!method_args.is_empty()).then(|| quote! { ::<#(#method_args),*> });
 
-    let body = if has_receiver {
-        let arms = variants.iter().map(|(v, ty, attrs)| {
-            let variant_attrs = attrs.iter().filter(|a| is_attr_allowed(a, false));
-            let call = quote! { <#ty as #trait_path #trait_ty_generics>::#method_ident #turbofish (#inner, #(#args),*) };
-            let call = if is_async {
-                quote! { #call.await }
-            } else {
-                call
-            };
-            let call = if returns_self {
-                quote! { #enum_ident::#v(#call) }
-            } else {
-                call
-            };
-            quote! { #(#variant_attrs)* #enum_ident::#v(#inner) => #call, }
-        });
-        quote! { match self { #(#arms)* } }
-    } else {
-        let (fallback_ident, fallback_ty) = fallback_variant.expect("validated above");
-        let call = quote! {
-            <#fallback_ty as #trait_path #trait_ty_generics>::#method_ident #turbofish (#(#args),*)
-        };
-        let call = if is_async {
-            quote! { #call.await }
-        } else {
-            call
-        };
+    let call = |ty: &syn::Type, receiver: Option<&TokenStream>| {
+        quote_spanned! {method_ident.span()=>
+            <#ty as #trait_path #trait_ty_generics>::#method_ident #turbofish (#receiver #(#args)*)
+        }
+    };
+    let wrap_return = |variant: &syn::Ident, value: TokenStream| {
         if returns_self {
-            quote! { #enum_ident::#fallback_ident(#call) }
+            quote! { Self::#variant(#value) }
         } else {
-            call
+            value
         }
     };
 
+    let body = if let Some(receiver) = sig.receiver() {
+        let (scrutinee, binding_mode) = match &receiver.kind {
+            syn::ReceiverKind::Reference(_, _, mutability) => {
+                (quote!(*self), quote!(ref #mutability))
+            }
+            syn::ReceiverKind::Typed(_, ty) => match ty.as_ref() {
+                syn::Type::Reference(reference) => {
+                    let mutability = &reference.mutability;
+                    (quote!(*self), quote!(ref #mutability))
+                }
+                _ => (quote!(self), quote!()),
+            },
+            _ => (quote!(self), quote!()),
+        };
+        let receiver_arg = quote!(#inner,);
+        if future_output.is_some() {
+            // Dispatch before creating the async block so it only captures
+            // the selected future, which may be Send even when self is not.
+            let pending = format_ident!("__disponent_pending", span = Span::mixed_site());
+            let future = format_ident!("__disponent_future", span = Span::mixed_site());
+            let never = format_ident!("__disponent_never", span = Span::mixed_site());
+            let mut generics = TokenStream::new();
+            let mut future_variants = TokenStream::new();
+            let mut arms = TokenStream::new();
+            let mut await_futures = TokenStream::new();
+            for (index, variant) in variants.iter().enumerate() {
+                let Variant { ident, ty, cfg, .. } = variant;
+                let cfg = cfg_attr(cfg.as_ref());
+                let param = format_ident!("F{index}");
+                let member = format_ident!("Variant{index}");
+                let call = call(ty, Some(&receiver_arg));
+                let value = wrap_return(ident, quote!(#future.await));
+                generics.extend(quote!(#cfg #param,));
+                future_variants.extend(quote!(#cfg #member(#param),));
+                arms.extend(quote! {
+                    #cfg Self::#ident(#binding_mode #inner) => __DisponentFuture::#member(#call),
+                });
+                await_futures.extend(quote!(#cfg __DisponentFuture::#member(#future) => #value,));
+            }
+            quote! {
+                enum __DisponentFuture<#generics> {
+                    #future_variants
+                    #[allow(dead_code)]
+                    Uninhabited(::core::convert::Infallible),
+                }
+                // With no enabled variants the first match cannot return.
+                #[allow(unreachable_code)]
+                {
+                    let #pending = match #scrutinee { #arms };
+                    async move {
+                        match #pending {
+                            #await_futures
+                            __DisponentFuture::Uninhabited(#never) => match #never {},
+                        }
+                    }
+                }
+            }
+        } else {
+            let arms = variants.iter().map(|variant| {
+                let Variant { ident, ty, cfg, .. } = variant;
+                let cfg = cfg_attr(cfg.as_ref());
+                let call = call(ty, Some(&receiver_arg));
+                let value = if sig.asyncness.is_some() {
+                    quote!(#call.await)
+                } else {
+                    call
+                };
+                let value = wrap_return(ident, value);
+                quote!(#cfg Self::#ident(#binding_mode #inner) => #value,)
+            });
+            quote!(match #scrutinee { #(#arms)* })
+        }
+    } else if let Some(Variant { ident, ty, .. }) = fallback_variant {
+        let call = call(ty, None);
+        if future_output.is_some() && returns_self {
+            let future = format_ident!("__disponent_future", span = Span::mixed_site());
+            quote! {
+                let #future = #call;
+                async move { Self::#ident(#future.await) }
+            }
+        } else if sig.asyncness.is_some() {
+            wrap_return(ident, quote!(#call.await))
+        } else {
+            wrap_return(ident, call)
+        }
+    } else {
+        quote_spanned!(method_ident.span()=> ::core::compile_error!(#MISSING_FALLBACK))
+    };
+
+    let where_clause = sig.generics.where_clause.take();
+    let extra_bounds = if inherent_trait_generics.is_some() {
+        variant_bounds
+    } else {
+        &TokenStream::new()
+    };
+    let where_clause = build_where_clause(where_clause.as_ref(), None, extra_bounds);
+    let attrs = method.attrs.iter().filter(|attr| {
+        let path = attr.path();
+        path.is_ident("cfg") || path.is_ident("cfg_attr") || path.is_ident("doc")
+    });
     let inline_attr = (*inline).then(|| quote! { #[inline] });
 
-    Ok(quote! { #(#attrs)* #inline_attr #vis #sig { #body } })
+    Ok(quote! { #(#attrs)* #inline_attr #inherent #sig #where_clause { #body } })
 }
 
 fn generic_param_name(p: &syn::GenericParam) -> &syn::Ident {
@@ -330,35 +417,13 @@ fn generic_param_name(p: &syn::GenericParam) -> &syn::Ident {
     }
 }
 
-fn typed_inputs(sig: &syn::Signature, has_receiver: bool) -> impl Iterator<Item = &syn::PatType> {
-    sig.inputs
-        .iter()
-        .skip(usize::from(has_receiver))
-        .filter_map(|arg| match arg {
-            syn::FnArg::Typed(pat) => Some(pat),
-            _ => None,
-        })
-}
-
-fn is_attr_allowed(attr: &syn::Attribute, include_doc: bool) -> bool {
-    let allowed = if include_doc {
-        &["cfg", "cfg_attr", "doc"] as &[_]
-    } else {
-        &["cfg", "cfg_attr"] as &[_]
-    };
-    attr.path()
-        .segments
-        .last()
-        .is_some_and(|s| allowed.contains(&s.ident.to_string().as_str()))
-}
-
-fn extract_future_output(output: &syn::ReturnType) -> (bool, syn::ReturnType) {
+fn extract_future_output(output: &syn::ReturnType) -> Option<syn::ReturnType> {
     let syn::ReturnType::Type(_, ty) = output else {
-        return (false, output.clone());
+        return None;
     };
 
     let syn::Type::ImplTrait(impl_trait) = ty.as_ref() else {
-        return (false, output.clone());
+        return None;
     };
 
     let output_ty = impl_trait
@@ -380,34 +445,23 @@ fn extract_future_output(output: &syn::ReturnType) -> (bool, syn::ReturnType) {
             })
         });
 
-    output_ty
-        .map(|t| (true, syn::ReturnType::Type(Default::default(), Box::new(t))))
-        .unwrap_or((false, output.clone()))
+    output_ty.map(|t| syn::ReturnType::Type(Default::default(), Box::new(t)))
 }
 
 fn build_where_clause(
     enum_where: Option<&syn::WhereClause>,
     trait_where: Option<&syn::WhereClause>,
-    variant_bounds: &[TokenStream],
-) -> Option<syn::WhereClause> {
-    if enum_where.is_none() && trait_where.is_none() && variant_bounds.is_empty() {
+    extra_bounds: &TokenStream,
+) -> Option<TokenStream> {
+    if enum_where.is_none() && trait_where.is_none() && extra_bounds.is_empty() {
         return None;
     }
 
-    let mut combined = enum_where.cloned().unwrap_or_else(|| syn::WhereClause {
-        where_token: syn::Token![where](proc_macro2::Span::call_site()),
-        predicates: Default::default(),
-    });
-
-    if let Some(tw) = trait_where {
-        combined.predicates.extend(tw.predicates.clone());
-    }
-
-    for bound in variant_bounds {
-        combined.predicates.push(syn::parse_quote!(#bound));
-    }
-
-    Some(combined)
+    let predicates = enum_where
+        .into_iter()
+        .chain(trait_where)
+        .flat_map(|clause| &clause.predicates);
+    Some(quote!(where #(#predicates,)* #extra_bounds))
 }
 
 fn is_wrapped_self(ty: &syn::Type) -> bool {
@@ -427,42 +481,23 @@ fn is_wrapped_self(ty: &syn::Type) -> bool {
     inner.path.segments.len() == 1 && inner.path.segments[0].ident == "Self"
 }
 
-fn replace_self_with(ty: &mut syn::Type, replacement: &syn::Type) {
-    let syn::Type::Path(p) = ty else { return };
-    if p.path.segments.len() == 1 && p.path.segments[0].ident == "Self" {
-        *ty = replacement.clone();
-        return;
-    }
+fn replace_self_in_predicate(predicate: &mut syn::WherePredicate, replacement: &syn::Type) {
+    use syn::visit_mut::{self, VisitMut};
 
-    for seg in &mut p.path.segments {
-        if let syn::PathArguments::AngleBracketed(args) = &mut seg.arguments {
-            for arg in &mut args.args {
-                match arg {
-                    syn::GenericArgument::Type(t) => replace_self_with(t, replacement),
-                    syn::GenericArgument::AssocType(at) => {
-                        replace_self_with(&mut at.ty, replacement)
-                    }
-                    _ => {}
-                }
+    struct ReplaceSelf<'a>(&'a syn::Type);
+
+    impl VisitMut for ReplaceSelf<'_> {
+        fn visit_type_mut(&mut self, ty: &mut syn::Type) {
+            if matches!(ty, syn::Type::Path(path) if path.qself.is_none() && path.path.is_ident("Self"))
+            {
+                *ty = self.0.clone();
+            } else {
+                visit_mut::visit_type_mut(self, ty);
             }
         }
     }
-}
 
-fn replace_self_in_path(path: &mut syn::Path, replacement: &syn::Type) {
-    for seg in &mut path.segments {
-        if let syn::PathArguments::AngleBracketed(args) = &mut seg.arguments {
-            for arg in &mut args.args {
-                match arg {
-                    syn::GenericArgument::Type(t) => replace_self_with(t, replacement),
-                    syn::GenericArgument::AssocType(at) => {
-                        replace_self_with(&mut at.ty, replacement)
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
+    ReplaceSelf(replacement).visit_where_predicate_mut(predicate);
 }
 
 fn returns_bare_self(output: &syn::ReturnType) -> bool {
@@ -475,10 +510,6 @@ fn returns_bare_self(output: &syn::ReturnType) -> bool {
     type_path.qself.is_none()
         && type_path.path.segments.len() == 1
         && type_path.path.segments[0].ident == "Self"
-}
-
-fn is_fallback_attr(attr: &syn::Attribute) -> bool {
-    attr.path().is_ident("fallback")
 }
 
 fn return_type_contains_self(output: &syn::ReturnType) -> bool {

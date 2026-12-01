@@ -1,0 +1,16 @@
+error[E0277]: the trait bound `T: Default` is not satisfied
+ --> tests/compile_fail/fallback_missing_bound.rs:4:15
+  |
+4 |         Value(T),
+  |               ^ the trait `Default` is not implemented for `T`
+  |
+note: required by a bound in `Make::make`
+ --> tests/compile_fail/fallback_missing_bound.rs:8:39
+  |
+7 |     trait Make {
+8 |         fn make() -> Self where Self: Default;
+  |                                       ^^^^^^^ required by this bound in `Make::make`
+help: consider further restricting type parameter `T` with trait `Default`
+  |
+2 |     enum Wrapper<T: Make + std::default::Default> {
+  |                          +++++++++++++++++++++++

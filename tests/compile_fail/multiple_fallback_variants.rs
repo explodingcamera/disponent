@@ -3,6 +3,7 @@ disponent::declare!(
     pub enum Factory {
         #[fallback]
         A(A),
+        #[cfg(all())]
         #[fallback]
         B(B),
     }

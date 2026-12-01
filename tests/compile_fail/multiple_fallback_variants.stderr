@@ -1,5 +1,15 @@
-error: Only one enum variant can be marked with #[fallback]
- --> tests/compile_fail/multiple_fallback_variants.rs:3:14
-  |
-3 |     pub enum Factory {
-  |              ^^^^^^^
+error[E0592]: duplicate definitions with name `make`
+  --> tests/compile_fail/multiple_fallback_variants.rs:1:1
+   |
+ 1 | / disponent::declare!(
+ 2 | |     #[disponent::configure(inherent)]
+ 3 | |     pub enum Factory {
+ 4 | |         #[fallback]
+...  |
+14 | | );
+   | | ^
+   | | |
+   | |_duplicate definitions for `make`
+   |   other definition for `make`
+   |
+   = note: this error originates in the macro `disponent::declare` (in Nightly builds, run with -Z macro-backtrace for more info)

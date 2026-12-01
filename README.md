@@ -5,7 +5,13 @@
 [<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-disponent-66c2a5?style=flat-square&labelColor=555555&logo=docs.rs" height="20">](https://docs.rs/disponent)
 [<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/explodingcamera/disponent/ci.yaml?branch=main&style=flat-square" height="20">](https://github.com/explodingcamera/disponent/actions?query=branch%3Amain)
 
-`disponent` is an alternative to using `dyn Trait` trait objects for dispatching to multiple implementations of a trait. Works with async methods, generics, `#[cfg]` attributes, `no_std` and even traits that are not object safe.
+`disponent` is an alternative to using `dyn Trait` trait objects for dispatching to multiple implementations of a trait. It generates an enum that forwards
+trait methods to the active variant, without a vtable or heap allocations.
+
+This works with traits that cannot be used as `dyn Trait`, including traits with
+generic or async methods. The enum is `Send` and `Sync` when all its variants are,
+so you can move or share it across threads. You can even use `#[cfg]` on enum variants
+to include them only for certain features or platforms.
 
 ## Usage
 
@@ -84,17 +90,18 @@ declare!(
 
 ## Generated Code
 
-The above example generates the following code:
+The generated `SayHello` implementation (simplified):
 
 ```rust
 #[automatically_derived]
 impl SayHello for FooOrBar {
-    async fn say_hello(&self) -> () {
+    async fn say_hello(&self) {
         match self {
             FooOrBar::Foo(inner) => SayHello::say_hello(inner).await,
             FooOrBar::Bar(inner) => SayHello::say_hello(inner).await,
         }
     }
+
     fn name(&self) -> &'static str {
         match self {
             FooOrBar::Foo(inner) => SayHello::name(inner),

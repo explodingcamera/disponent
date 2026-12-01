@@ -21,6 +21,7 @@ syn = { version = "^3.0", default-features = false, features = [
   "parsing",
   "printing",
   "proc-macro",
+  "visit-mut",
 ] }
 
 [dev-dependencies]

@@ -1,4 +1,4 @@
-error: Unknown configuration option
+error: Unknown configuration option `unknown_option`. Expected `inherent`, `from`, `try_into`, or `inline`
  --> tests/compile_fail/unknown_config.rs:2:28
   |
 2 |     #[disponent::configure(unknown_option)]

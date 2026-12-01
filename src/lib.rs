@@ -41,23 +41,42 @@
 //!
 //! ## Fallback Variant for Methods Without Receiver
 //!
-//! For trait methods without a receiver (for example `fn make() -> Self`), mark exactly one enum
-//! variant with `#[fallback]`.
+//! For trait methods without a receiver (for example `fn make() -> Self`), mark exactly one
+//! enabled enum variant with `#[fallback]`.
 //!
 //! `disponent` forwards no-receiver methods to the fallback variant's inner type. For `-> Self`,
 //! the inner return value is wrapped into the fallback enum variant.
+//! The inner type must satisfy any bounds required by the method. When generating a trait impl
+//! for a generic enum, declare any additional bounds on the enum itself.
 
+mod conditional;
 mod convert;
 mod forward;
 
+use conditional::{cfg_attr, cfg_condition};
 use proc_macro2::TokenStream;
-use quote::ToTokens;
+use quote::{ToTokens, quote};
 use syn::{
     Result,
     parse::{Parse, ParseStream},
     parse_macro_input,
     spanned::Spanned,
 };
+
+struct Variant<'a> {
+    ident: &'a syn::Ident,
+    ty: &'a syn::Type,
+    cfg: Option<TokenStream>,
+    fallback: bool,
+}
+
+fn is_configure(attr: &syn::Attribute) -> bool {
+    let path = attr.path();
+    path.is_ident("configure")
+        || (path.segments.len() == 2
+            && path.segments[0].ident == "disponent"
+            && path.segments[1].ident == "configure")
+}
 
 enum InherentConfig {
     Inherit,
@@ -86,45 +105,45 @@ impl Parse for Remote {
 
 impl Parse for Configure {
     fn parse(input: ParseStream) -> Result<Self> {
-        let mut inherent: Option<InherentConfig> = None;
-        let mut from = false;
-        let mut try_into = false;
-        let mut inline = false;
+        let mut config = Self::default();
 
         while !input.is_empty() {
             let ident: syn::Ident = input.parse()?;
             match ident.to_string().as_str() {
                 "inherent" => {
-                    if input.peek(syn::token::Paren) {
+                    config.inherent = Some(if input.peek(syn::token::Paren) {
                         let content;
                         syn::parenthesized!(content in input);
                         let vis: syn::Visibility = content.parse()?;
-                        inherent = Some(InherentConfig::Explicit(vis));
+                        if !content.is_empty() {
+                            return Err(content
+                                .error("expected a visibility such as `pub` or `pub(crate)`"));
+                        }
+                        InherentConfig::Explicit(vis)
                     } else {
-                        inherent = Some(InherentConfig::Inherit);
-                    }
+                        InherentConfig::Inherit
+                    });
                 }
-                "from" => from = true,
-                "try_into" => try_into = true,
-                "inline" => inline = true,
+                "from" => config.from = true,
+                "try_into" => config.try_into = true,
+                "inline" => config.inline = true,
                 _ => {
                     return Err(syn::Error::new(
                         ident.span(),
-                        "Unknown configuration option",
+                        format!(
+                            "Unknown configuration option `{ident}`. Expected `inherent`, `from`, `try_into`, or `inline`"
+                        ),
                     ));
                 }
             }
-            if input.peek(syn::Token![,]) {
-                input.parse::<syn::Token![,]>()?;
+            if !input.is_empty() {
+                input
+                    .parse::<syn::Token![,]>()
+                    .map_err(|_| input.error("expected `,` between configuration options"))?;
             }
         }
 
-        Ok(Configure {
-            inherent,
-            from,
-            try_into,
-            inline,
-        })
+        Ok(config)
     }
 }
 
@@ -158,42 +177,29 @@ impl Parse for Disponent {
             .ok_or_else(|| syn::Error::new(out.span(), "Missing enum definition"))?;
 
         for attr in &enum_def.attrs {
-            let is_configure = attr
+            let named_configure = attr
                 .path()
                 .segments
                 .last()
                 .is_some_and(|segment| segment.ident == "configure");
-            let path = attr.path();
-            let is_allowed_configure_path = path.is_ident("configure")
-                || (path.segments.len() == 2
-                    && path.segments[0].ident == "disponent"
-                    && path.segments[1].ident == "configure");
-
-            if is_configure && !is_allowed_configure_path {
+            if named_configure && !is_configure(attr) {
                 return Err(syn::Error::new(
-                    path.span(),
-                    "Inside declare!, use #[configure(...)] or #[disponent::configure(...)] (do not rename configure)",
-                ));
-            }
-
-            if !is_allowed_configure_path && attr.parse_args::<Configure>().is_ok() {
-                return Err(syn::Error::new(
-                    path.span(),
-                    "Inside declare!, use #[configure(...)] or #[disponent::configure(...)] (do not rename configure)",
+                    attr.path().span(),
+                    "Use `#[disponent::configure(...)]` inside `declare!`. The `configure` macro cannot be renamed.",
                 ));
             }
         }
 
-        let config = enum_def
-            .attrs
-            .iter()
-            .find(|attr| {
-                attr.path()
-                    .segments
-                    .last()
-                    .is_some_and(|segment| segment.ident == "configure")
-            })
-            .map(|attr| attr.parse_args::<Configure>())
+        let mut config_attrs = enum_def.attrs.iter().filter(|attr| is_configure(attr));
+        let config_attr = config_attrs.next();
+        if let Some(duplicate) = config_attrs.next() {
+            return Err(syn::Error::new(
+                duplicate.span(),
+                "Combine configuration options in a single `#[disponent::configure(...)]` attribute",
+            ));
+        }
+        let config = config_attr
+            .map(syn::Attribute::parse_args::<Configure>)
             .transpose()?
             .unwrap_or_default();
 
@@ -210,28 +216,71 @@ impl Parse for Disponent {
             .transpose()?
             .map(|remote| remote.path);
 
+        let variants = enum_def
+            .variants
+            .iter()
+            .map(|variant| {
+                let ty = match &variant.fields {
+                    syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+                        &fields.unnamed[0].ty
+                    }
+                    _ => {
+                        return Err(syn::Error::new(
+                            variant.span(),
+                            "Expected a variant with one unnamed field, such as `Variant(Inner)`",
+                        ));
+                    }
+                };
+                Ok(Variant {
+                    ident: &variant.ident,
+                    ty,
+                    cfg: cfg_condition(&variant.attrs),
+                    fallback: variant
+                        .attrs
+                        .iter()
+                        .any(|attr| attr.path().is_ident("fallback")),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let enum_condition = cfg_condition(&enum_def.attrs);
+        let enum_cfg = cfg_attr(enum_condition.as_ref());
+        // Preserve the path's source span so rust-analyzer can show its documentation.
+        let config_reference = config_attr
+            .map(syn::Attribute::path)
+            .filter(|path| !path.is_ident("configure"))
+            .map(|path| quote!(#enum_cfg const _: () = { use #path as _; };));
+        let trait_condition = cfg_condition(&trait_def.attrs);
+        let trait_cfg = cfg_attr(trait_condition.as_ref());
+
         let forward_to_variant = forward::forward_to_variant(
             config.inherent.as_ref(),
             config.inline,
             &enum_def,
             &trait_def,
             remote_path.as_ref(),
-        )?;
+            &variants,
+        );
+        let forward_to_variant = match forward_to_variant {
+            Err(error) if enum_cfg.is_some() || trait_cfg.is_some() => error.to_compile_error(),
+            result => result?,
+        };
 
         let from_impl = if config.from {
-            convert::impl_from(&enum_def)?
+            convert::impl_from(&enum_def, &variants, enum_cfg.as_ref())
         } else {
             TokenStream::new()
         };
 
         let try_into_impl = if config.try_into {
-            convert::impl_try_into(&enum_def)?
+            convert::impl_try_into(&enum_def, &variants, enum_cfg.as_ref())
         } else {
             TokenStream::new()
         };
 
         for item in &mut file.items {
             if let syn::Item::Enum(enum_def) = item {
+                enum_def.attrs.retain(|attr| !is_configure(attr));
                 for variant in &mut enum_def.variants {
                     variant
                         .attrs
@@ -243,6 +292,9 @@ impl Parse for Disponent {
 
         let definition = quote::quote! {
             #file
+            #config_reference
+            #enum_cfg
+            #trait_cfg
             #forward_to_variant
             #from_impl
             #try_into_impl
@@ -263,7 +315,7 @@ impl ToTokens for Disponent {
 /// Enum variants must be newtype fields (single unnamed field). Each variant's inner type
 /// must implement the declared trait.
 ///
-/// Methods without a receiver require exactly one enum variant marked `#[fallback]`.
+/// Methods without a receiver require exactly one enabled enum variant marked `#[fallback]`.
 ///
 /// Use [`#[disponent::configure(...)]`][configure] on the enum for options like `inherent` or `from`.
 /// Use [`#[disponent::remote(...)]`][remote] on the trait to implement a remote trait.
@@ -296,7 +348,7 @@ pub fn declare(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 
 /// Configure the enum forwarding behavior.
 ///
-/// Apply to the enum within [`declare!`] with any combination of:
+/// Apply to the enum within [`declare!`]. Use comma-separated options:
 /// - `inherent`: Generate inherent methods on the enum with the same visibility as the enum
 /// - `inherent(<visibility>)`: Generate inherent methods with explicit visibility (e.g., `inherent(pub)`, `inherent(pub(crate))`)
 /// - `inline`: Add `#[inline]` to all generated methods
@@ -325,25 +377,14 @@ pub fn declare(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro_attribute]
 pub fn configure(
     _input: proc_macro::TokenStream,
-    out: proc_macro::TokenStream,
+    item: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
-    let mut item = match syn::parse(out.clone()) {
-        Ok(syn::Item::Enum(enum_def)) => enum_def,
-        _ => {
-            return quote::quote! {
-                compile_error!("The #[disponent::configure] attribute can only be applied to enums within the declare! macro");
-            }.into();
-        }
+    let message = if matches!(syn::parse(item), Ok(syn::Item::Enum(_))) {
+        "Use `#[disponent::configure(...)]` inside `declare!`. The `configure` macro cannot be renamed."
+    } else {
+        "The #[disponent::configure] attribute can only be applied to enums within the declare! macro"
     };
-
-    item.attrs.retain(|attr| {
-        attr.path()
-            .segments
-            .last()
-            .is_none_or(|segment| segment.ident != "configure")
-    });
-
-    quote::quote!(#item).into()
+    quote!(compile_error!(#message);).into()
 }
 
 // TODO: support for multiple traits and/or traits in the same macro invocation

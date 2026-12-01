@@ -1,6 +1,8 @@
 disponent::declare!(
     #[disponent::configure(inherent)]
     pub enum Factory {
+        #[cfg(any())]
+        #[fallback]
         A(A),
         B(B),
     }

@@ -1,8 +1,5 @@
-error: All variants must be newtype with one field
- --> tests/compile_fail/not_newtype_variant.rs:2:5
+error: Expected a variant with one unnamed field, such as `Variant(Inner)`
+ --> tests/compile_fail/not_newtype_variant.rs:3:9
   |
-2 | /     pub enum FooOrBar {
-3 | |         Foo(Foo, Bar),
-4 | |         Baz(Baz),
-5 | |     }
-  | |_____^
+3 |         Foo(Foo, Bar),
+  |         ^^^^^^^^^^^^^

@@ -1,4 +1,4 @@
-use disponent::{configure, declare};
+use disponent::declare;
 
 pub struct Foo;
 pub struct Bar;

@@ -1,5 +1,5 @@
-error: Methods without a receiver require a #[fallback] enum variant
- --> tests/compile_fail/static_trait_method_no_fallback.rs:9:12
-  |
-9 |         fn make() -> Self;
-  |            ^^^^
+error: Mark one enabled enum variant with `#[fallback]` to forward this method without a receiver
+  --> tests/compile_fail/static_trait_method_no_fallback.rs:11:12
+   |
+11 |         fn make() -> Self;
+   |            ^^^^
